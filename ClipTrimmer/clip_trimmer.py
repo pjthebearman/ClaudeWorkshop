@@ -218,6 +218,47 @@ def recording_path(video_id):
     return path
 
 
+def move_to_bin(path):
+    """Send a file to the Recycle Bin (or Trash). Raises an error if it's still there afterwards."""
+    for _ in range(25):  # Windows won't move a file that's open, and the player may take a moment to let go
+        try:
+            os.rename(path, path)
+            break
+        except PermissionError:
+            time.sleep(0.2)
+    else:
+        raise RuntimeError("Another program is using that recording. Close it there and try again.")
+
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        class Operation(ctypes.Structure):  # SHFILEOPSTRUCTW
+            _pack_ = 8 if ctypes.sizeof(ctypes.c_void_p) == 8 else 1
+            _fields_ = [("hwnd", wintypes.HWND), ("func", wintypes.UINT), ("source", ctypes.c_void_p),
+                        ("target", ctypes.c_void_p), ("flags", ctypes.c_ushort), ("aborted", wintypes.BOOL),
+                        ("mappings", ctypes.c_void_p), ("title", ctypes.c_void_p)]
+        source = ctypes.create_unicode_buffer(str(path) + "\0")  # a list of files, so it needs two nulls
+        ctypes.windll.user32.GetForegroundWindow.restype = wintypes.HWND
+        # Delete, with undo (the bin) and no "are you sure?" or error pop-ups. WANTNUKEWARNING still asks
+        # if Windows would delete the file for good, e.g. because it's too big for the bin.
+        op = Operation(hwnd=ctypes.windll.user32.GetForegroundWindow(), func=3,
+                       source=ctypes.addressof(source), flags=0x0040 | 0x0010 | 0x0400 | 0x4000)
+        failed = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+        if op.aborted and path.exists():
+            raise RuntimeError("Cancelled. The recording is still there.")
+        if failed:
+            raise RuntimeError(f"Windows couldn't move that recording to the Recycle Bin (error {failed}).")
+    elif sys.platform == "darwin":
+        subprocess.run(["osascript", "-e", "on run argv", "-e",
+                        'tell application "Finder" to delete (POSIX file (item 1 of argv) as alias)',
+                        "-e", "end run", str(path)], capture_output=True, check=True)
+    else:
+        subprocess.run(["gio", "trash", str(path)], capture_output=True, check=True)
+    if path.exists():
+        raise RuntimeError("That recording couldn't be moved to the bin.")
+
+
 THUMBS = Path(tempfile.gettempdir()) / "clip_trimmer_thumbs"
 
 
@@ -782,6 +823,17 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 return self.send_json({"error": f"Couldn't open that recording: {e}"}, 400)
             self.send_json({"ok": True})
+        elif url.path == "/api/bin":  # right-click in the recordings list
+            try:
+                path = recording_path(body.get("id", ""))
+                if job["state"] == "running" and job["source"] == str(path):
+                    return self.send_json({"error": "Wait for that recording's export to finish."}, 409)
+                move_to_bin(path)
+            except Exception as e:
+                return self.send_json({"error": str(e)}, 400)
+            if state["path"] == path:  # it was open, so go back to nothing open
+                state.update(path=None, info=None, version=state["version"] + 1)
+            self.send_json({"ok": True})
         elif url.path == "/api/open":
             reply = queue.Queue()
             dialog_requests.put(reply)
@@ -947,6 +999,10 @@ PAGE = r"""<!doctype html>
   .thumb span { position: absolute; right: 3px; bottom: 3px; background: #000b; color: #fff; font-size: .75em; padding: 0 4px; border-radius: 2px; }
   .about { min-width: 0; font-size: .85em; }
   .about b { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; font-weight: 600; }
+  .item.target { border-color: var(--fg); }
+  #menu { position: fixed; z-index: 10; background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: 4px; box-shadow: 0 4px 16px #0006; }
+  #menu[hidden] { display: none; }
+  #menu button { display: block; border-color: transparent; }
   @media (max-width: 760px) { #app { display: block; height: auto; } aside { max-height: 45vh; border-right: 0; border-bottom: 1px solid var(--line); } }
   header { display: flex; gap: 12px; align-items: baseline; flex-wrap: wrap; }
   h1 { font-size: 1.2rem; margin: 0; }
@@ -1030,6 +1086,7 @@ PAGE = r"""<!doctype html>
   Drop a video anywhere on this page to open it.</p>
 </main>
 </div>
+<div id="menu" role="menu" hidden><button id="toBin" role="menuitem"></button></div>
 <script>
 const T = new URLSearchParams(location.search).get('t');
 const $ = id => document.getElementById(id);
@@ -1075,6 +1132,12 @@ async function load() {
   const s = await api('/api/state');
   $('empty').hidden = !!s.info;
   $('editor').hidden = !s.info;
+  if (!s.info && info) {  // the open recording went to the bin
+    info = null; version = s.version;
+    $('file').textContent = '';
+    document.title = 'Clip Trimmer';
+    video.removeAttribute('src'); video.load();
+  }
   if (s.info && s.version !== version) {
     version = s.version; info = s.info;
     $('file').textContent = s.name + ' · ' + info.width + '×' + info.height + ' · ' + Math.round(info.fps) + ' fps' +
@@ -1111,7 +1174,7 @@ function showJob(job) {
   $('message').textContent = (running && other ? 'Previous clip: ' : '') + job.message +
     (running && !other ? ' You can still change the clip name, or pick the next recording.' : '');
   $('reveal').hidden = job.state !== 'done';
-  $('error').textContent = job.state === 'error' ? job.message : '';
+  if (job.state === 'error') $('error').textContent = job.message;  // otherwise leave other errors showing
 }
 // Keep checking in: shows export progress, and picks up clips dropped onto the .bat while this is open.
 async function poll() {
@@ -1233,11 +1296,11 @@ let tabbing = false;  // unless it was reached with Tab, to use it by keyboard
 video.addEventListener('focus', () => { if (!tabbing) setTimeout(() => video.blur()); });
 function claim(e) { e.preventDefault(); e.stopImmediatePropagation(); }
 window.addEventListener('keyup', e => {  // buttons, including the video's own, are pressed when Space is released
-  if (e.key === ' ' && info && !e.target.matches('input, select')) claim(e);
+  if (e.key === ' ' && info && !e.target.matches('input, select, #menu *')) claim(e);
 }, true);
 window.addEventListener('keydown', e => {
   if (e.key === 'Tab') { tabbing = true; setTimeout(() => { tabbing = false; }); }
-  if (!info || e.target.matches('input, select') || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (!info || e.target.matches('input, select, #menu *') || e.ctrlKey || e.metaKey || e.altKey) return;
   const frame = 1 / ((info && info.fps) || 60);
   const actions = {
     ' ': () => video.paused ? video.play() : video.pause(),
@@ -1275,6 +1338,7 @@ function makeCard(v) {
   card.querySelector('.muted').textContent = ago(v.modified) + ' · ' + size;
   card.dataset.id = v.id;
   card.onclick = () => { card.blur(); pick(v.id); };  // blur, so Space plays the video
+  card.oncontextmenu = e => { e.preventDefault(); openMenu(card, v, e); };
   watcher.observe(card);
   return card;
 }
@@ -1337,6 +1401,55 @@ async function pick(id) {
   try { await api('/api/pick', { id }); await load(); } catch (e) { $('error').textContent = e.message; }
   opening = false;
 }
+
+// ---- Right-click menu
+const BIN = /^Win/.test(navigator.platform) ? 'Recycle Bin' : 'Trash';
+let menuCard = null, menuVideo = null;
+$('toBin').textContent = 'Move to ' + BIN;
+
+function openMenu(card, v, e) {
+  closeMenu();
+  menuCard = card; menuVideo = v;
+  card.classList.add('target');
+  const menu = $('menu'), at = card.getBoundingClientRect();
+  menu.hidden = false;
+  const x = e.clientX || at.left + 20, y = e.clientY || at.top + 20;  // no position when opened by keyboard
+  menu.style.left = Math.min(x, innerWidth - menu.offsetWidth - 4) + 'px';
+  menu.style.top = Math.min(y, innerHeight - menu.offsetHeight - 4) + 'px';
+  $('toBin').focus({ focusVisible: false });
+}
+function closeMenu() {
+  $('menu').hidden = true;
+  if (menuCard) menuCard.classList.remove('target');
+  menuCard = null;
+}
+window.addEventListener('pointerdown', e => { if (!$('menu').contains(e.target)) closeMenu(); }, true);
+window.addEventListener('keydown', e => { if (e.key === 'Escape') closeMenu(); }, true);
+window.addEventListener('blur', closeMenu);
+// The browser's own menu is only useful for text boxes (paste) and the video (speed, picture in picture).
+window.addEventListener('contextmenu', e => { if (!e.target.matches('input, video')) e.preventDefault(); });
+$('videos').addEventListener('scroll', closeMenu);
+
+$('toBin').onclick = async () => {
+  const v = menuVideo, isOpen = menuCard && menuCard.classList.contains('current');
+  closeMenu();
+  if (opening) return;
+  opening = true;
+  $('error').textContent = $('notice').textContent = '';
+  // Windows can't move a file that's being played, so let go of it first.
+  const src = video.src, at = video.currentTime;
+  if (isOpen) { video.pause(); video.removeAttribute('src'); video.load(); }
+  try {
+    await api('/api/bin', { id: v.id });
+    await load();
+    await loadLibrary();
+    $('notice').textContent = 'Moved ' + v.name + ' to the ' + BIN + '. Its space is freed when you empty the ' + BIN + '.';
+  } catch (e) {
+    if (isOpen) { video.src = src; video.currentTime = at; }
+    $('error').textContent = e.message;
+  }
+  opening = false;
+};
 
 $('filter').addEventListener('input', filterCards);
 window.addEventListener('focus', loadLibrary);

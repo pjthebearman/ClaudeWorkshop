@@ -28,6 +28,11 @@ recording, but only one clip exports at a time. New recordings appear in the lis
 within a few seconds. To list a different folder, set the `CLIP_TRIMMER_CAPTURES`
 environment variable to it.
 
+When you've got what you want from a recording, right-click it in the list and
+choose **Move to Recycle Bin**. Clips you've exported are kept. Windows only frees
+the space once you empty the Recycle Bin. If a recording is too big for the bin,
+Windows asks before deleting it for good.
+
 For a video that's somewhere else:
 
 - **Open from elsewhere…** shows the usual file picker.
