@@ -931,7 +931,7 @@ PAGE = r"""<!doctype html>
   body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.4 system-ui, sans-serif; }
   #app { display: grid; grid-template-columns: 300px minmax(0, 1fr); height: 100vh; }
   main { padding: 16px; overflow-y: auto; }
-  main > * { max-width: 1100px; margin-left: auto; margin-right: auto; }
+  main > *, main > .row { max-width: 1100px; margin-left: auto; margin-right: auto; }
   aside { display: flex; flex-direction: column; min-height: 0; border-right: 1px solid var(--line); }
   #libraryTop { padding: 16px 12px 8px; }
   #libraryTop h2 { font-size: 1rem; margin: 0; }
@@ -1226,7 +1226,17 @@ function upload(file) {
   });
 }
 
-document.addEventListener('keydown', e => {
+// Shortcuts are taken on the way down to the page's controls (capture): once clicked, the browser's own
+// video controls also act on Space and the arrows, which would undo the play/pause or skip twice.
+// The video's timeline keeps keys to itself while focused, so clicking it gives the focus back.
+let tabbing = false;  // unless it was reached with Tab, to use it by keyboard
+video.addEventListener('focus', () => { if (!tabbing) setTimeout(() => video.blur()); });
+function claim(e) { e.preventDefault(); e.stopImmediatePropagation(); }
+window.addEventListener('keyup', e => {  // buttons, including the video's own, are pressed when Space is released
+  if (e.key === ' ' && info && !e.target.matches('input, select')) claim(e);
+}, true);
+window.addEventListener('keydown', e => {
+  if (e.key === 'Tab') { tabbing = true; setTimeout(() => { tabbing = false; }); }
   if (!info || e.target.matches('input, select') || e.ctrlKey || e.metaKey || e.altKey) return;
   const frame = 1 / ((info && info.fps) || 60);
   const actions = {
@@ -1239,8 +1249,10 @@ document.addEventListener('keydown', e => {
     'o': () => setEnd(video.currentTime),
   };
   const action = actions[e.key.length === 1 ? e.key.toLowerCase() : e.key];
-  if (action) { e.preventDefault(); action(); }
-});
+  if (!action) return;
+  claim(e);
+  if (!(e.key === ' ' && e.repeat)) action();  // holding Space shouldn't flicker between play and pause
+}, true);
 
 // ---- The recordings list
 const cards = new Map();  // id|size|modified -> its button, so thumbnails survive refreshes
