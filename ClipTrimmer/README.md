@@ -16,22 +16,29 @@ No other packages are needed.
 
 ## Use
 
-- **Windows:** drag a video onto `Clip Trimmer.bat`, or double-click it to pick a file.
-- **Anywhere:** `python clip_trimmer.py "path/to/video.mp4"`
+Double-click `Clip Trimmer.bat` (or run `python clip_trimmer.py`). On Windows it
+opens in its own window, using Edge; elsewhere it opens in your browser. Keep
+the small terminal window open while you work; closing it (or pressing **Quit**)
+stops the tool.
 
-The editor opens in your browser. Keep the small terminal window open while
-you work; closing it (or pressing **Quit**) stops the tool.
+The list on the left shows every video in `Videos\Captures` and its subfolders,
+newest first, with a thumbnail and length. Click one, make your clip, export,
+then click the next. You don't have to wait for an export before opening another
+recording, but only one clip exports at a time. New recordings appear in the list
+within a few seconds. To list a different folder, set the `CLIP_TRIMMER_CAPTURES`
+environment variable to it.
 
-To switch clips, drag the next one onto `Clip Trimmer.bat` (or use **Open
-another…**). If Clip Trimmer is already running, it hands the clip over and
-closes straight away, and the open tab switches to it within a second. If
-you'd closed the tab, a new one opens.
+For a video that's somewhere else:
 
-You can also drop a video straight onto the Clip Trimmer page. Browsers don't
-tell pages where a dropped file is, so Clip Trimmer looks for one with the
-same name and size near your last clip and in Videos, Desktop and Downloads,
-and opens it in place. If it isn't there, the page copies it in (with a
-progress readout) and works from a temporary copy, deleted when you move on.
+- **Open from elsewhere…** shows the usual file picker.
+- Drop it onto the page. Browsers don't tell pages where a dropped file is, so
+  Clip Trimmer looks for one with the same name and size near your last clip and
+  in Videos, Desktop and Downloads, and opens it in place. If it isn't there, the
+  page copies it in and works from a temporary copy, deleted when you move on.
+- Drag it onto `Clip Trimmer.bat`, or run `python clip_trimmer.py "path/to/video.mp4"`.
+  If Clip Trimmer is already running, the open window switches to it.
+
+To make a clip:
 
 1. Scrub to the moment. The selection starts as the last 30 seconds, since
    that's usually where the replay moment is.

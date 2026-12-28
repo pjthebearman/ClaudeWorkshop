@@ -4,10 +4,12 @@
 Usage:
     python clip_trimmer.py [video file]
 
-With no file, a file picker opens. The editor opens in your web browser; this
-window must stay open while you use it. Needs Python 3.8+ and ffmpeg/ffprobe
+The editor lists every recording in your Videos/Captures folder: pick one, export a
+clip, pick the next. This window must stay open while you use it. Needs Python 3.8+ and ffmpeg/ffprobe
 on PATH. No other packages.
 """
+import base64
+import hashlib
 import json
 import os
 import queue
@@ -36,7 +38,7 @@ DISCORD_LIMITS = {20: "20 MB (free)", 50: "50 MB (Nitro Basic)", 500: "500 MB (N
 state = {"path": None, "info": None, "version": 0, "url": None, "seen": 0.0}
 # Lets a second launch (e.g. dragging another clip onto the .bat) hand its file to the running copy.
 INSTANCE_FILE = Path(tempfile.gettempdir()) / "clip_trimmer_instance.json"
-job = {"state": "idle", "progress": 0.0, "message": "", "output": None}
+job = {"state": "idle", "progress": 0.0, "message": "", "output": None, "version": 0, "source": None}
 job_lock = threading.Lock()
 dialog_requests = queue.Queue()  # file dialogs must run on the main thread
 
@@ -73,8 +75,17 @@ def load_file(path):
     state.update(path=path, info=info, version=state["version"] + 1, must_keep=[])
     if path.parent != UPLOADS:
         state["folder"] = path.parent  # where your recordings are, for finding dropped clips
-    if previous and previous != path and previous.parent == UPLOADS:
+    exporting = job["state"] == "running" and job["source"] == str(previous)
+    if previous and previous != path and previous.parent == UPLOADS and not exporting:
         remove_quietly(previous)  # a copied-in clip we've finished with
+
+
+def open_file(path):
+    """Load a recording into the editor. A running export carries on with its own recording."""
+    load_file(path)
+    with job_lock:
+        if job["state"] != "running":
+            job.update(state="idle", progress=0.0, message="", output=None)
 
 
 # Clips dropped onto the page that couldn't be found on disk are copied here while they're open.
@@ -166,6 +177,76 @@ def clips_folder(src):
     return (Path(root).expanduser() if root else videos_folder() / "Clips") / game_name(src)
 
 
+def captures_folder():
+    """Where the recordings list comes from: Videos/Captures, unless CLIP_TRIMMER_CAPTURES says otherwise."""
+    chosen = os.environ.get("CLIP_TRIMMER_CAPTURES")
+    if chosen:
+        return Path(chosen).expanduser()
+    usual, moved = Path.home() / "Videos" / "Captures", videos_folder() / "Captures"
+    return moved if moved.is_dir() and not usual.is_dir() else usual
+
+
+def list_recordings():
+    """Every video in the captures folder and its subfolders, newest first."""
+    root = captures_folder()
+    exports = os.environ.get("CLIP_TRIMMER_FOLDER")
+    exports = os.path.normcase(os.path.abspath(os.path.expanduser(exports))) if exports else None
+    found = []
+    for folder, subfolders, files in os.walk(root):
+        # Finished clips aren't recordings, if they're saved somewhere inside the captures folder.
+        subfolders[:] = [d for d in subfolders if not d.startswith((".", "$"))
+                         and os.path.normcase(os.path.abspath(os.path.join(folder, d))) != exports]
+        for name in files:
+            if os.path.splitext(name)[1].lower() not in VIDEO_TYPES or name.startswith(("~exporting", "._")):
+                continue
+            path = Path(folder) / name
+            try:
+                info = path.stat()
+            except OSError:
+                continue  # deleted just now
+            found.append({"id": path.relative_to(root).as_posix(), "name": path.stem,
+                          "size": info.st_size, "modified": info.st_mtime})
+    return sorted(found, key=lambda v: v["modified"], reverse=True)
+
+
+def recording_path(video_id):
+    """The full path for an id from list_recordings(); refuses anything outside the captures folder."""
+    root = captures_folder().resolve()
+    path = (root / str(video_id)).resolve()
+    if root not in path.parents or path.suffix.lower() not in VIDEO_TYPES or not path.is_file():
+        raise ValueError("That recording isn't there any more.")
+    return path
+
+
+THUMBS = Path(tempfile.gettempdir()) / "clip_trimmer_thumbs"
+
+
+def thumbnail(path):
+    """A small picture from the middle of a recording, and its length. Kept in the temp folder."""
+    info = path.stat()
+    key = hashlib.sha256(f"{path}|{info.st_size}|{info.st_mtime_ns}".encode()).hexdigest()[:32]
+    cached = THUMBS / (key + ".json")
+    try:
+        return json.loads(cached.read_text())
+    except (OSError, ValueError):
+        pass
+    duration = probe(path)["duration"]
+    image = subprocess.run(
+        [FFMPEG, "-v", "error", "-ss", f"{duration / 2:.3f}", "-i", str(path), "-map", "0:v:0", "-frames:v", "1",
+         "-vf", "scale=240:-2", "-f", "image2pipe", "-c:v", "mjpeg", "-pix_fmt", "yuvj420p", "-"],
+        capture_output=True, check=True, timeout=30).stdout
+    result = {"duration": duration,
+              "image": "data:image/jpeg;base64," + base64.b64encode(image).decode() if image else None}
+    try:
+        THUMBS.mkdir(parents=True, exist_ok=True)
+        part = THUMBS / f"{key}.{secrets.token_hex(3)}.part"
+        part.write_text(json.dumps(result))
+        os.replace(part, cached)
+    except OSError:
+        pass  # it'll just be made again next time
+    return result
+
+
 def unique_output(src, start, end, name, suffix):
     def stamp(t):
         return f"{int(t // 60)}m{int(t % 60):02d}s"
@@ -228,7 +309,7 @@ FILL_AUDIO_GAPS = "aresample=async=1:min_hard_comp=0.01"
 MAX_PIECES = 50  # keeps the ffmpeg command comfortably under Windows' length limit
 
 
-def analyze(start, duration, tracks=0):
+def analyze(src, start, duration, tracks=0):
     """Brightness, two motion measures (% of screen changed) and game volume (dB) for every STEP."""
     def changed(label, threshold):
         return (f"[{label}]tblend=all_mode=difference,lut=y='if(gt(val\\,{threshold})\\,255\\,0)',"
@@ -244,7 +325,7 @@ def analyze(start, duration, tracks=0):
         labels.append("sound")
     with tempfile.TemporaryDirectory() as tmp:  # relative file names avoid escaping Windows paths
         outputs = [x for label in labels for x in ("-map", f"[o{label}]", "-f", "null", "-")]
-        run_ffmpeg(["-ss", f"{start:.3f}", "-t", f"{duration:.3f}", "-i", str(state["path"]),
+        run_ffmpeg(["-ss", f"{start:.3f}", "-t", f"{duration:.3f}", "-i", str(src),
                     "-filter_complex", graph, *outputs], duration, 0, 0.15, cwd=tmp)
 
         def read(label):
@@ -374,10 +455,9 @@ def source_graph(ranges, tracks, with_audio=True):
 
 # ---------------------------------------------------------------- export
 
-def export(mode, start, end, limit_mb, idle_mode, out):
+def export(src, info, must_keep, mode, start, end, limit_mb, idle_mode, out):
     """Encode the selection into `out` (a temporary name; the final one is chosen when it's done).
     Returns a note about idle time for the finished message."""
-    src, info = state["path"], state["info"]
     duration = end - start
     seek = ["-ss", f"{start:.3f}", "-t", f"{duration:.3f}", "-i", str(src)]
     tracks = info["audio_tracks"]
@@ -385,8 +465,8 @@ def export(mode, start, end, limit_mb, idle_mode, out):
     ranges, lo, note = [], 0.0, ""
     if idle_mode != "off":
         job["message"] = "Finding idle time…"
-        keep = [(a - start, b - start) for a, b in state.get("must_keep", []) if b > start and a < end]
-        ranges = plan_cuts(*analyze(start, duration, tracks), duration, idle_mode, keep)
+        keep = [(a - start, b - start) for a, b in must_keep if b > start and a < end]
+        ranges = plan_cuts(*analyze(src, start, duration, tracks), duration, idle_mode, keep)
         kept = sum(b - a for a, b in ranges)
         if not ranges or duration - kept < 0.5:
             ranges = []  # nothing worth cutting
@@ -464,20 +544,22 @@ def export_clip(src, mode="original", idle_mode="aggressive", name="", start=0.0
     load_file(src)
     state["must_keep"] = list(must_keep)
     state["background"] = True
-    job.update(state="running", progress=0.0, message="", output=None, name=name)
-    export_thread(mode, start, end if end is not None else state["info"]["duration"], limit_mb, idle_mode)
+    job.update(state="running", progress=0.0, message="", output=None, name=name,
+               version=state["version"], source=str(state["path"]))
+    export_thread(state["path"], state["info"], state["must_keep"], mode, start,
+                  end if end is not None else state["info"]["duration"], limit_mb, idle_mode)
     if job["state"] != "done":
         raise RuntimeError(job["message"])
     return Path(job["output"]), job["message"]
 
 
-def export_thread(mode, start, end, limit_mb, idle_mode):
-    src = state["path"]
+def export_thread(src, info, must_keep, mode, start, end, limit_mb, idle_mode):
+    """Works only from what it's given, because another recording may be opened while it runs."""
     folder = clips_folder(src)
     part = folder / f"~exporting {secrets.token_hex(3)}.mp4"
     try:
         folder.mkdir(parents=True, exist_ok=True)
-        note = export(mode, start, end, limit_mb, idle_mode, part)
+        note = export(src, info, must_keep, mode, start, end, limit_mb, idle_mode, part)
         # The clip name can be changed while encoding, so it's only read now, at the very end.
         out = unique_output(src, start, end, job.get("name", ""), " - Discord" if mode == "discord" else "")
         os.replace(part, out)
@@ -487,6 +569,8 @@ def export_thread(mode, start, end, limit_mb, idle_mode):
     except Exception as e:  # report anything back to the page
         remove_quietly(part)
         job.update(state="error", message=str(e))
+    if src.parent == UPLOADS and src != state["path"]:
+        remove_quietly(src)  # a copied-in clip that was only still here for this export
 
 
 def reveal(path):
@@ -497,6 +581,22 @@ def reveal(path):
         subprocess.Popen(["open", "-R", str(path)])
     else:
         subprocess.Popen(["xdg-open", str(path.parent)])
+
+
+def open_page():
+    """Show the editor in a window of its own (Edge, on Windows), or else in the default browser."""
+    if os.environ.get("CLIP_TRIMMER_NO_BROWSER"):
+        return
+    if sys.platform == "win32":
+        for place in ("ProgramFiles(x86)", "ProgramFiles", "LocalAppData"):
+            edge = Path(os.environ.get(place) or "C:/") / "Microsoft/Edge/Application/msedge.exe"
+            if edge.is_file():
+                try:
+                    subprocess.Popen([str(edge), f"--app={state['url']}", "--window-size=1400,950"])
+                    return
+                except OSError:
+                    break
+    webbrowser.open(state["url"])
 
 
 def pick_file():
@@ -554,6 +654,21 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"name": path.name if path else None, "folder": str(path.parent) if path else None,
                             "version": state["version"], "info": state["info"], "job": job,
                             "limits": DISCORD_LIMITS, "idle_modes": IDLE_MODES, "save_to": str(clips_folder(path)) if path else None})
+        elif url.path == "/api/recordings":
+            folder = captures_folder()
+            current = None
+            if state["path"]:
+                try:
+                    current = state["path"].relative_to(folder.resolve()).as_posix()
+                except ValueError:
+                    pass  # opened from somewhere else
+            self.send_json({"folder": str(folder), "exists": folder.is_dir(), "current": current,
+                            "videos": list_recordings()})
+        elif url.path == "/api/thumb":
+            try:
+                self.send_json(thumbnail(recording_path(query.get("id", [""])[0])))
+            except Exception:  # e.g. still being recorded
+                self.send_json({"duration": None, "image": None})
         else:
             self.send_error(404)
 
@@ -598,8 +713,8 @@ class Handler(BaseHTTPRequestHandler):
     def receive_upload(self, name):
         """A dropped clip that wasn't found on disk: the page sends the file itself."""
         name = clean_name(os.path.basename(name)) or "clip.mp4"
-        if job["state"] == "running":
-            return self.send_json({"error": "Wait for the export to finish."}, 409)
+        if job["state"] == "running" and job["source"] == str((UPLOADS / name).resolve()):
+            return self.send_json({"error": "Wait for that clip's export to finish."}, 409)
         try:
             remaining = int(self.headers.get("Content-Length") or 0)
             UPLOADS.mkdir(parents=True, exist_ok=True)
@@ -613,8 +728,7 @@ class Handler(BaseHTTPRequestHandler):
                         raise ConnectionError("upload cut short")
                     f.write(chunk)
                     remaining -= len(chunk)
-            load_file(target)
-            job.update(state="idle", progress=0.0, message="", output=None)
+            open_file(target)
         except ConnectionError:
             remove_quietly(UPLOADS / name)
             return
@@ -654,12 +768,21 @@ class Handler(BaseHTTPRequestHandler):
             with job_lock:
                 if job["state"] == "running":
                     return self.send_json({"error": "An export is already running."}, 409)
-                job.update(state="running", progress=0.0, message="Starting…", output=None, name=name)
-            threading.Thread(target=export_thread, args=(mode, start, end, limit, idle), daemon=True).start()
+                job.update(state="running", progress=0.0, message="Starting…", output=None, name=name,
+                           version=state["version"], source=str(state["path"]))
+                args = (state["path"], state["info"], state["must_keep"])
+            threading.Thread(target=export_thread, args=(*args, mode, start, end, limit, idle), daemon=True).start()
+            self.send_json({"ok": True})
+        elif url.path == "/api/pick":  # from the recordings list
+            try:
+                open_file(recording_path(body.get("id", "")))
+            except subprocess.CalledProcessError:
+                return self.send_json({"error": "Couldn't open that recording. If it's still being recorded, "
+                                                "try again when it's finished."}, 400)
+            except Exception as e:
+                return self.send_json({"error": f"Couldn't open that recording: {e}"}, 400)
             self.send_json({"ok": True})
         elif url.path == "/api/open":
-            if job["state"] == "running":
-                return self.send_json({"error": "Wait for the export to finish."}, 409)
             reply = queue.Queue()
             dialog_requests.put(reply)
             result = reply.get()
@@ -671,32 +794,30 @@ class Handler(BaseHTTPRequestHandler):
                 reveal(job["output"])
             self.send_json({"ok": True})
         elif url.path == "/api/name":  # the clip name, edited while an export runs
-            job["name"] = str(body.get("name", ""))
+            if body.get("version") == job["version"]:  # not a name for a recording opened since
+                job["name"] = str(body.get("name", ""))
             self.send_json({"ok": True})
         elif url.path == "/api/find":  # a clip dropped onto the page
-            if job["state"] == "running":
-                return self.send_json({"error": "Wait for the export to finish."}, 409)
             try:
                 found = find_on_disk(os.path.basename(str(body["name"])), int(body["size"]))
                 if found:
-                    load_file(found)
-                    job.update(state="idle", progress=0.0, message="", output=None)
+                    open_file(found)
             except (KeyError, TypeError, ValueError):
                 return self.send_json({"error": "Bad request"}, 400)
             except Exception as e:
                 return self.send_json({"error": f"Couldn't open that file: {e}"}, 400)
             self.send_json({"found": bool(found)})
         elif url.path == "/api/load":  # from a second launch
-            if job["state"] == "running":
-                return self.send_json({"error": "Clip Trimmer is busy exporting. Try again when it finishes."}, 409)
             try:
-                load_file(str(body.get("path", "")))
+                open_file(str(body.get("path", "")))
             except Exception as e:
                 return self.send_json({"error": f"Couldn't open that file: {e}"}, 400)
-            job.update(state="idle", progress=0.0, message="", output=None)
             # The open page picks the new clip up by itself; if the tab was closed, open a new one.
-            if time.monotonic() - state["seen"] > 5 and not os.environ.get("CLIP_TRIMMER_NO_BROWSER"):
-                webbrowser.open(state["url"])
+            if time.monotonic() - state["seen"] > 5:
+                open_page()
+            self.send_json({"ok": True})
+        elif url.path == "/api/show":  # from a second launch with no file
+            open_page()
             self.send_json({"ok": True})
         elif url.path == "/api/quit":
             self.send_json({"ok": True})
@@ -712,12 +833,13 @@ class Server(ThreadingHTTPServer):
 
 
 def hand_off(path):
-    """Give the file to an already-running Clip Trimmer. Returns its reply, or None if none is running."""
+    """Give the file (or None, to just show the window) to an already-running Clip Trimmer. Returns its reply, or None if none is running."""
     try:
         running = json.loads(INSTANCE_FILE.read_text())
+        body = {"path": str(Path(path).expanduser().resolve())} if path else {}
         request = urllib.request.Request(
-            f"http://127.0.0.1:{int(running['port'])}/api/load",
-            data=json.dumps({"path": str(Path(path).expanduser().resolve())}).encode(),
+            f"http://127.0.0.1:{int(running['port'])}/api/{'load' if path else 'show'}",
+            data=json.dumps(body).encode(),
             headers={"X-Token": running["token"], "Content-Type": "application/json"})
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # never via a proxy
         with opener.open(request, timeout=10) as reply:
@@ -739,10 +861,7 @@ def main():
         input("Press Enter to close.")
         return 1
 
-    path = sys.argv[1] if len(sys.argv) > 1 else pick_file()
-    if not path:
-        print("No file chosen.")
-        return 0
+    path = sys.argv[1] if len(sys.argv) > 1 else None  # with no file, choose from the recordings list
     reply = hand_off(path)
     if reply and reply.get("ok"):
         print("Opened in the Clip Trimmer that's already running.")
@@ -754,7 +873,8 @@ def main():
 
     shutil.rmtree(UPLOADS, ignore_errors=True)  # copies left behind if it was closed unexpectedly
     try:
-        load_file(path)
+        if path:
+            load_file(path)
     except Exception as e:
         print(f"Couldn't open {path}: {e}")
         input("Press Enter to close.")
@@ -767,10 +887,9 @@ def main():
         INSTANCE_FILE.write_text(json.dumps({"port": server.server_port, "token": TOKEN}))
     except OSError:
         pass  # dropping more clips will just open another copy
-    print(f"Clip Trimmer is open in your browser. If it isn't, visit:\n  {url}")
+    print(f"Clip Trimmer is open. If you don't see it, visit:\n  {url}")
     print("Keep this window open while you work. Close it (or press Ctrl+C) to quit.")
-    if not os.environ.get("CLIP_TRIMMER_NO_BROWSER"):
-        webbrowser.open(url)
+    open_page()
 
     try:
         while True:
@@ -783,8 +902,7 @@ def main():
             try:
                 chosen = pick_file()
                 if chosen:
-                    load_file(chosen)
-                    job.update(state="idle", progress=0.0, message="", output=None)
+                    open_file(chosen)
                 reply.put(chosen)
             except Exception as e:
                 reply.put(e)
@@ -811,7 +929,25 @@ PAGE = r"""<!doctype html>
   :root { color-scheme: light dark; --bg: #f6f4ef; --fg: #222; --muted: #666; --line: #ccc; --accent: #2f6f4f; --sel: #2f6f4f55; }
   @media (prefers-color-scheme: dark) { :root { --bg: #1d1d1b; --fg: #eee; --muted: #aaa; --line: #444; --accent: #6cc196; --sel: #6cc19655; } }
   body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.4 system-ui, sans-serif; }
-  main { max-width: 1000px; margin: 0 auto; padding: 16px; }
+  #app { display: grid; grid-template-columns: 300px minmax(0, 1fr); height: 100vh; }
+  main { padding: 16px; overflow-y: auto; }
+  main > * { max-width: 1100px; margin-left: auto; margin-right: auto; }
+  aside { display: flex; flex-direction: column; min-height: 0; border-right: 1px solid var(--line); }
+  #libraryTop { padding: 16px 12px 8px; }
+  #libraryTop h2 { font-size: 1rem; margin: 0; }
+  #libraryFolder { font-size: .85em; overflow-wrap: anywhere; margin: 2px 0 8px; }
+  #filter { box-sizing: border-box; width: 100%; }
+  #videos { flex: 1; overflow-y: auto; padding: 0 8px 8px; }
+  #libraryNote { padding: 0 4px; overflow-wrap: anywhere; }
+  .item[hidden] { display: none; }
+  .item { display: flex; gap: 8px; width: 100%; text-align: left; border-color: transparent; padding: 6px; margin-bottom: 2px; }
+  .item.current { background: var(--sel); border-color: var(--accent); }
+  .thumb { position: relative; flex: none; width: 104px; height: 59px; background: #000; border-radius: 3px; overflow: hidden; }
+  .thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .thumb span { position: absolute; right: 3px; bottom: 3px; background: #000b; color: #fff; font-size: .75em; padding: 0 4px; border-radius: 2px; }
+  .about { min-width: 0; font-size: .85em; }
+  .about b { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; font-weight: 600; }
+  @media (max-width: 760px) { #app { display: block; height: auto; } aside { max-height: 45vh; border-right: 0; border-bottom: 1px solid var(--line); } }
   header { display: flex; gap: 12px; align-items: baseline; flex-wrap: wrap; }
   h1 { font-size: 1.2rem; margin: 0; }
   #file { color: var(--muted); overflow-wrap: anywhere; flex: 1; }
@@ -837,13 +973,24 @@ PAGE = r"""<!doctype html>
 </style>
 </head>
 <body>
+<div id="app">
+<aside>
+  <div id="libraryTop">
+    <h2>Recordings</h2>
+    <div id="libraryFolder" class="muted"></div>
+    <input id="filter" type="search" placeholder="Filter by name" aria-label="Filter recordings by name">
+  </div>
+  <div id="videos"><p id="libraryNote" class="muted">Loading…</p><div id="items"></div></div>
+</aside>
 <main>
   <header>
     <h1>Clip Trimmer</h1>
     <span id="file"></span>
-    <button id="open">Open another…</button>
+    <button id="open">Open from elsewhere…</button>
     <button id="quit">Quit</button>
   </header>
+  <p id="empty" class="muted" hidden>Pick a recording from the list to start.</p>
+  <div id="editor" hidden>
   <video id="video" controls preload="auto"></video>
   <p id="codec" class="muted" hidden>Your browser can't preview this video's format, but you can still type times below and export.</p>
   <div id="bar" title="Click to seek"><div id="range"></div><div id="head"></div></div>
@@ -870,6 +1017,8 @@ PAGE = r"""<!doctype html>
     <select id="idle" title="Automatically remove pauses where nothing happens"></select>
   </div>
 
+  </div>
+
   <div class="row" id="status" hidden>
     <progress id="progress" max="1" value="0"></progress>
     <span id="message"></span>
@@ -880,6 +1029,7 @@ PAGE = r"""<!doctype html>
   <p class="muted">Keys: <kbd>Space</kbd> play/pause · <kbd>←</kbd>/<kbd>→</kbd> 1s (<kbd>Shift</kbd> 5s) · <kbd>,</kbd>/<kbd>.</kbd> one frame · <kbd>I</kbd>/<kbd>O</kbd> set start/end.
   Drop a video anywhere on this page to open it.</p>
 </main>
+</div>
 <script>
 const T = new URLSearchParams(location.search).get('t');
 const $ = id => document.getElementById(id);
@@ -923,11 +1073,13 @@ function setEnd(t) { end = Math.max(0, Math.min(t, duration())); if (end <= star
 
 async function load() {
   const s = await api('/api/state');
-  if (s.version !== version) {
+  $('empty').hidden = !!s.info;
+  $('editor').hidden = !s.info;
+  if (s.info && s.version !== version) {
     version = s.version; info = s.info;
     $('file').textContent = s.name + ' · ' + info.width + '×' + info.height + ' · ' + Math.round(info.fps) + ' fps' +
       (info.audio_tracks > 1 ? ' · ' + info.audio_tracks + ' audio tracks' : '');
-    $('limit').innerHTML = Object.entries(s.limits).map(([mb, label]) => `<option value="${mb}">${label}</option>`).join('');
+    if (!$('limit').options.length) $('limit').innerHTML = Object.entries(s.limits).map(([mb, label]) => `<option value="${mb}">${label}</option>`).join('');
     if (!$('idle').options.length) $('idle').innerHTML = Object.entries(s.idle_modes).map(([k, label]) => `<option value="${k}">${label}</option>`).join('');
     $('codec').hidden = true;
     $('name').value = '';
@@ -939,6 +1091,7 @@ async function load() {
     video.src = '/video?t=' + encodeURIComponent(T) + '&v=' + version;
     start = Math.max(0, info.duration - 30); end = info.duration;
     render();
+    loadLibrary();
   }
   showJob(s.job);
 }
@@ -947,14 +1100,16 @@ let lastJob = '';
 function showJob(job) {
   const running = job.state === 'running';
   $('progress').value = job.progress;
-  const key = job.state + '|' + job.message;
+  const other = job.version !== version;  // exporting a clip from a recording opened earlier
+  const key = job.state + '|' + job.message + '|' + other;
   if (key === lastJob) return;  // polling: leave the page (and any message on it) alone
   lastJob = key;
-  $('exportOriginal').disabled = $('exportDiscord').disabled = $('open').disabled = running;
+  $('exportOriginal').disabled = $('exportDiscord').disabled = running;
   $('status').hidden = job.state === 'idle' || job.state === 'error';
   $('progress').value = job.progress;
   $('progress').hidden = !running;
-  $('message').textContent = job.message + (running ? ' You can still change the clip name.' : '');
+  $('message').textContent = (running && other ? 'Previous clip: ' : '') + job.message +
+    (running && !other ? ' You can still change the clip name, or pick the next recording.' : '');
   $('reveal').hidden = job.state !== 'done';
   $('error').textContent = job.state === 'error' ? job.message : '';
 }
@@ -971,7 +1126,7 @@ async function exportClip(mode) {
   video.pause();
   try {
     await api('/api/export', { mode, start, end, limit: Number($('limit').value), name: $('name').value, idle: $('idle').value });
-    showJob({ state: 'running', progress: 0, message: 'Starting…' });
+    showJob({ state: 'running', progress: 0, message: 'Starting…', version });
   } catch (e) { $('error').textContent = e.message; }
 }
 
@@ -1003,7 +1158,8 @@ for (const id of ['start', 'end']) {
 let nameTimer = null;
 $('name').addEventListener('input', () => {
   clearTimeout(nameTimer);
-  nameTimer = setTimeout(() => api('/api/name', { name: $('name').value }).catch(() => {}), 250);
+  const change = { name: $('name').value, version };  // tied to this recording, even if you switch straight after
+  nameTimer = setTimeout(() => api('/api/name', change).catch(() => {}), 250);
 });
 $('exportOriginal').onclick = () => exportClip('original');
 $('exportDiscord').onclick = () => exportClip('discord');
@@ -1015,6 +1171,7 @@ $('open').onclick = async () => {
 $('quit').onclick = async () => {
   closed = true;
   await api('/api/quit', {}).catch(() => {});
+  window.close();  // works when it has its own window; otherwise say it's done
   document.body.innerHTML = '<main><h1>Clip Trimmer closed</h1><p>You can close this tab.</p></main>';
 };
 
@@ -1070,7 +1227,7 @@ function upload(file) {
 }
 
 document.addEventListener('keydown', e => {
-  if (e.target.matches('input, select') || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (!info || e.target.matches('input, select') || e.ctrlKey || e.metaKey || e.altKey) return;
   const frame = 1 / ((info && info.fps) || 60);
   const actions = {
     ' ': () => video.paused ? video.play() : video.pause(),
@@ -1084,6 +1241,95 @@ document.addEventListener('keydown', e => {
   const action = actions[e.key.length === 1 ? e.key.toLowerCase() : e.key];
   if (action) { e.preventDefault(); action(); }
 });
+
+// ---- The recordings list
+const cards = new Map();  // id|size|modified -> its button, so thumbnails survive refreshes
+let opening = false, listing = '';
+
+function ago(seconds) {
+  const d = new Date(seconds * 1000), day = x => new Date(x).setHours(0, 0, 0, 0);
+  const days = Math.round((day(Date.now()) - day(d)) / 864e5);
+  const time = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  return (days === 0 ? 'Today' : days === 1 ? 'Yesterday' : d.toLocaleDateString([], { day: 'numeric', month: 'short', year: 'numeric' })) + ' ' + time;
+}
+
+function makeCard(v) {
+  const card = document.createElement('button');
+  card.className = 'item';
+  card.title = v.id;
+  card.innerHTML = '<div class="thumb"></div><div class="about"><b></b><div class="muted"></div></div>';
+  card.querySelector('b').textContent = v.name;
+  const size = v.size >= 1e9 ? (v.size / 1e9).toFixed(1) + ' GB' : Math.max(1, Math.round(v.size / 1e6)) + ' MB';
+  card.querySelector('.muted').textContent = ago(v.modified) + ' · ' + size;
+  card.dataset.id = v.id;
+  card.onclick = () => { card.blur(); pick(v.id); };  // blur, so Space plays the video
+  watcher.observe(card);
+  return card;
+}
+
+// Thumbnails are made only for recordings scrolled into view, one at a time so the video stays responsive.
+const wanted = new Set();
+let fetching = false;
+const watcher = new IntersectionObserver(entries => {
+  for (const e of entries) e.isIntersecting ? wanted.add(e.target) : wanted.delete(e.target);
+  fetchThumbs();
+});
+async function fetchThumbs() {
+  if (fetching) return;
+  fetching = true;
+  while (wanted.size && !closed) {
+    const card = wanted.values().next().value;
+    wanted.delete(card);
+    watcher.unobserve(card);
+    try {
+      const t = await api('/api/thumb?id=' + encodeURIComponent(card.dataset.id));
+      const box = card.querySelector('.thumb');
+      if (t.image) { const img = new Image(); img.alt = ''; img.src = t.image; box.append(img); }
+      if (t.duration) { const len = document.createElement('span'); len.textContent = fmt(Math.floor(t.duration)).split('.')[0]; box.append(len); }
+    } catch (e) {}
+  }
+  fetching = false;
+}
+
+function filterCards() {
+  const words = $('filter').value.toLowerCase().split(/\s+/).filter(Boolean);
+  for (const card of $('items').children) card.hidden = !words.every(w => card.dataset.id.toLowerCase().includes(w));
+}
+
+async function loadLibrary() {
+  if (closed) return;
+  let lib;
+  try { lib = await api('/api/recordings'); } catch (e) { return; }  // poll() reports a lost connection
+  $('libraryFolder').textContent = lib.folder;
+  $('libraryNote').hidden = lib.videos.length > 0;
+  $('libraryNote').textContent = lib.exists ? 'No videos in this folder yet. New recordings show up here by themselves.'
+    : "This folder doesn't exist. Set CLIP_TRIMMER_CAPTURES to the folder your recordings are in.";
+  const keys = lib.videos.map(v => v.id + '|' + v.size + '|' + v.modified);
+  if (keys.join('\n') !== listing) {
+    listing = keys.join('\n');
+    lib.videos.forEach((v, i) => { if (!cards.has(keys[i])) cards.set(keys[i], makeCard(v)); });
+    const current = new Set(keys);
+    for (const [key, card] of cards) if (!current.has(key)) { watcher.unobserve(card); wanted.delete(card); cards.delete(key); }
+    const scroll = $('videos').scrollTop;
+    $('items').replaceChildren(...keys.map(k => cards.get(k)));
+    $('videos').scrollTop = scroll;
+    filterCards();
+  }
+  for (const card of cards.values()) card.classList.toggle('current', card.dataset.id === lib.current);
+}
+
+async function pick(id) {
+  if (opening) return;
+  opening = true;
+  $('error').textContent = '';
+  try { await api('/api/pick', { id }); await load(); } catch (e) { $('error').textContent = e.message; }
+  opening = false;
+}
+
+$('filter').addEventListener('input', filterCards);
+window.addEventListener('focus', loadLibrary);
+setInterval(loadLibrary, 5000);  // new recordings appear by themselves
+loadLibrary();
 
 load().catch(e => { $('error').textContent = e.message; });
 </script>
